@@ -28,3 +28,10 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Crash dumps
+*.stackdump
+bash.exe.stackdump
+
+# Generated reports
+reports/*.md
