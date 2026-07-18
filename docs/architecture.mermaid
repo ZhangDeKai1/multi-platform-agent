@@ -1,0 +1,72 @@
+flowchart TB
+    subgraph Orchestrator["调度层 Agent Orchestrator"]
+        SM["状态机管理<br/>Collect → Embed → Match<br/>→ Profit → Risk → Push"]
+    end
+
+    subgraph DataLayer["数据采集层"]
+        TB_API["淘宝开放平台 API<br/>item.get / items.search"]
+        PDD_API["拼多多开放平台 API<br/>pdd.goods.list"]
+        XY_Spider["闲鱼爬虫<br/>Playwright + 反反爬"]
+        AntiCrawl["反爬策略<br/>IP池 / 频率控制 / Cookie轮换"]
+        DataStore["数据落地<br/>JSONL + SQLite"]
+    end
+
+    subgraph EmbedLayer["表征计算层"]
+        Embed["Embedding 生成<br/>通义千问 text-embedding-v3<br/>1024维"]
+        CLIP["图像表征<br/>CLIP-ViT-L/14<br/>768维（生产环境）"]
+        Fuse["向量融合<br/>0.6×图像 + 0.4×文本"]
+        VecDB["向量库<br/>Milvus / Qdrant"]
+    end
+
+    subgraph MatchLayer["匹配引擎层（核心）"]
+        Coarse["粗排<br/>向量 Top-50 ANN<br/>cosine > 0.75"]
+        Fine["精排<br/>规格属性结构化对比<br/>品牌0.3 + 型号0.3 + 其他0.4"]
+        LLM["LLM 复核<br/>通义千问 qwen-plus<br/>temperature=0"]
+    end
+
+    subgraph BusinessLayer["业务逻辑层"]
+        Profit["利润计算<br/>毛利 = 售价 - 采购价<br/>- 运费 - 佣金 - 推广"]
+        Risk["风险评估<br/>规则层 + 异常检测 + LLM"]
+        Filter["机会过滤<br/>毛利率≥25% + 低风险<br/>+ 置信度≥0.85"]
+    end
+
+    subgraph OutputLayer["推送层"]
+        Report["每日汇总报告<br/>Markdown / 邮件"]
+        API["API 回调<br/>Webhook 通知"]
+        Action["一键代发/囤货方案"]
+    end
+
+    Orchestrator --> DataLayer
+    DataLayer --> EmbedLayer
+    EmbedLayer --> MatchLayer
+    MatchLayer --> BusinessLayer
+    BusinessLayer --> OutputLayer
+
+    TB_API --> DataStore
+    PDD_API --> DataStore
+    XY_Spider --> AntiCrawl --> DataStore
+
+    DataStore --> Embed
+    DataStore --> CLIP
+    Embed --> Fuse
+    CLIP --> Fuse
+    Fuse --> VecDB
+
+    VecDB --> Coarse
+    Coarse --> Fine
+    Fine --> LLM
+
+    LLM --> Profit
+    LLM --> Risk
+    Profit --> Filter
+    Risk --> Filter
+    Filter --> Report
+    Filter --> API
+    Filter --> Action
+
+    style Orchestrator fill:#e1f5fe
+    style DataLayer fill:#fff3e0
+    style EmbedLayer fill:#f3e5f5
+    style MatchLayer fill:#fce4ec
+    style BusinessLayer fill:#e8f5e9
+    style OutputLayer fill:#fff9c4
