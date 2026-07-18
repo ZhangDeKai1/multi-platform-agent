@@ -533,15 +533,214 @@ def filter_opportunity(match):
 3. Nike Air Max 270 黑色 42 码：淘宝 ¥899 → 拼多多 ¥599，毛利率 28.5%，中风险（需验证正品）
 ```
 
-### 7.3 "一键代发"方案生成
+### 7.3 "一键代发/囤货"方案生成（核心决策）
 
-当匹配到 1688 货源时：
-- 生成"从 1688 代发至淘宝/拼多多"的操作链接模板
-- 预估每单利润 = 毛利 - 代发运费（通常 +3-5 元）
+**为什么这一节是"最后一公里"？**
 
-当需要囤货时：
-- 建议囤货量 = 日均销量 × 7 天（保证一周不断货）
-- 预估总投入 = 采购价 × 囤货量 + 运费
+前 3 层（匹配/利润/风险）只是把"数据"加工成"信息"；卖家真正需要的是"可执行的动作"。如果只给卖家一堆毛利率数字和"低风险"标签,卖家还得自己判断"到底该代发还是该囤货?囤多少?多久回本?"——这是决策成本,Agent 应该替人做。
+
+所以,**方案生成**的职责是把"信息"再加工成"行动":对每个推荐机会,给出明确的策略(代发 or 囤货)+ 量化的关键指标(首批量、预期日销、回本周期)。
+
+#### 7.3.1 代发 vs 囤货的本质差异
+
+两者的根本区别在于**库存风险承担方**:
+
+| 维度 | 一键代发 | 囤货 |
+|---|---|---|
+| 库存风险 | 供应商承担 | 卖家承担 |
+| 资金占用 | 几乎为 0 | 首批采购成本 |
+| 单件利润 | 薄(代发运费 +3-5 元) | 厚(省去代发加价) |
+| 发货时效 | 受供应商约束 | 卖家自控 |
+| 适用场景 | 试水/低频/高波动类目 | 高频/稳定需求/高利润类目 |
+
+因此,**决策必须综合 4 个维度**:利润率(值不值得压货)、销量(压了能否卖掉)、供应商可靠性(会否断货/翻车)、匹配确信度(是否真同款)。任一维度缺失,都不应推荐囤货。
+
+#### 7.3.2 决策规则
+
+阈值设计遵循"**囤货门槛 > 代入门槛**"原则 —— 囤货占资金、压库存,必须有更强的确信度才值得:
+
+| 维度 | 囤货门槛 | 代入门槛 | 设计理由 |
+|---|---|---|---|
+| 毛利率 | ≥ 30% | ≥ 25% | 囤货占资金,必须有足够厚的利润补偿 |
+| 7日销量(目标端) | ≥ 50 | ≥ 10 | 囤货需要稳定的出货速度,避免滞销 |
+| 店铺评分(目标端) | ≥ 4.7 | ≥ 4.5 | 囤货对供应商稳定性要求更高 |
+| 开店天数(目标端) | ≥ 365 | ≥ 180 | 长期经营的供应商更可靠 |
+| 风险等级 | 必须"低" | 必须"低" | 囤货放大风险,不容中/高风险 |
+| LLM 同款判断 | 必须"是" | 必须"是" | 不同款则一切白搭 |
+
+决策流程(优先级从上到下):
+```
+match → 满足全部"囤货"门槛?
+         ├─ 是 → 输出 ActionPlan(strategy=囤货, ...)
+         └─ 否 → 满足全部"代发"门槛?
+                  ├─ 是 → 输出 ActionPlan(strategy=代发, ...)
+                  └─ 否 → 不推荐(过滤掉)
+```
+
+任一维度不满足当前档位,则降级到下一档;两档都不满足则丢弃。
+
+#### 7.3.3 关键指标计算
+
+```python
+CROSS_PLATFORM_DECAY = 0.6   # 跨平台销量折损系数(经验值,偏保守)
+STOCKPILE_TURNOVER_DAYS = 7  # 囤货首批按 7 天周转
+
+def estimate_daily_sales(target_sales_7d: int) -> float:
+    """预期日销 = 目标端 7 日日均 × 跨平台折损"""
+    return (target_sales_7d / 7) * CROSS_PLATFORM_DECAY
+
+def suggested_batch_qty(daily_sales: float) -> int:
+    """囤货首批量 = 预期日销 × 周转天数,向上取整"""
+    return math.ceil(daily_sales * STOCKPILE_TURNOVER_DAYS)
+
+def payback_days(batch_qty: int, buy_price: float, shipping: float,
+                 per_unit_profit: float, daily_sales: float) -> Optional[int]:
+    """回本周期 = 首批投入 / (预期日销 × 单件毛利)"""
+    if daily_sales <= 0 or per_unit_profit <= 0:
+        return None
+    batch_cost = batch_qty * buy_price + shipping
+    return math.ceil(batch_cost / (daily_sales * per_unit_profit))
+```
+
+**系数 0.6 怎么来的?** 跨平台搬砖不是简单复制销量 —— 流量结构、竞争强度、客群画像都不一样。行业经验值是 0.5-0.7,本系统取 0.6 作为保守默认值。生产环境应基于历史数据回归拟合,并按类目细分(标目折损小,非标折损大)。
+
+**为什么囤货首批按 7 天周转?** 试水期不宜压过多库存。7 天既能观察真实销售节奏,又能控制资金占用。跑顺之后可扩到 14 天或 30 天。
+
+#### 7.3.4 方案数据结构
+
+```python
+class ActionStrategy(str, Enum):
+    DROPSHIP = "一键代发"
+    STOCKPILE = "囤货"
+
+class ActionPlan(BaseModel):
+    strategy: ActionStrategy
+    reason: str                              # 为什么选这个策略(给卖家看)
+    suggested_batch_qty: Optional[int]       # 囤货:首批数量;代发:null
+    estimated_daily_sales: float             # 预期日销
+    payback_days: Optional[int]              # 回本周期(天)
+    estimated_batch_cost: Optional[float]    # 首批投入(囤货)
+    per_unit_profit: float                   # 单件毛利(元)
+
+class Recommendation(BaseModel):
+    match: MatchResult
+    source_product: Product
+    target_product: Product
+    action_plan: ActionPlan
+    generated_at: str                        # ISO 时间戳
+```
+
+字段设计理由:
+- `reason` 是**人话**,不是 JSON 字段 —— 卖家要看的是"为什么推这个",不是机器日志
+- `suggested_batch_qty` 仅囤货时有值 —— 代发模式下库存由供应商管理
+- `payback_days` 可能为 None —— 当预期日销过低或毛利为负时无法计算
+
+#### 7.3.5 与 1688 货源对接(生产扩展)
+
+当系统接入 1688 数据源时:
+- **代发模式**:直接生成"从 1688 代发至淘宝/拼多多"的操作链接模板
+- 每单利润 = 毛利 - 代发运费(通常 +3-5 元)
+- 通过 1688 API 自动下单,实现真正的"一键"
+- 本 Demo 暂不实现,但数据结构已预留 `source_product.url` 字段
+
+---
+
+### 7.4 推送通道设计
+
+**核心思路**:推送 ≠ 发通知,推送 = **把可执行方案送到卖家手边**。所以通道选型要看"卖家在哪里做决策",而不是"哪个协议好实现"。
+
+#### 7.4.1 通道选型
+
+| 通道 | 优点 | 缺点 | 适用场景 | 本 Demo |
+|---|---|---|---|---|
+| Markdown 本地报告 | 零依赖、可留存、可转发、可审阅 | 不能主动触达 | 每日例行复盘 | ✅ 必做 |
+| 企业微信机器人 | 国内企业最常用,Markdown 格式,配置简单 | 单条 4096 字节限制 | 实时推送给团队 | ✅ 主做 |
+| 通用 HTTP POST | 灵活,可接飞书/钉钉/自建系统 | 需要用户自定消费端 | 二次开发集成 | ✅ 顺带 |
+| 邮件 | 正式、可存档 | SMTP 配置重、打开率低 | 日报归档 | ❌ 不做 |
+| 钉钉/飞书原生 | 企业常用 | 协议各异、签名复杂 | 特定企业场景 | ❌ 通过 HTTP POST 兼容 |
+
+**决策**:Demo 阶段做 Markdown + 企业微信 + 通用 HTTP,覆盖 90% 场景,留 `PushChannel` Protocol 便于扩展其他通道。
+
+#### 7.4.2 抽象接口
+
+```python
+class PushChannel(Protocol):
+    """所有推送通道的统一抽象"""
+    def push(self, recommendations: List[Recommendation], summary: dict) -> bool:
+        """推送成功返回 True,失败返回 False"""
+        ...
+```
+
+三个实现类 `MarkdownReport` / `WeChatWorkWebhook` / `GenericHttpPush` 都实现该 Protocol,CLI 通过 `--push markdown,wechat,http` 多选。
+
+#### 7.4.3 企业微信 Webhook 关键细节
+
+- 消息类型:`markdown`(不用 `text`,因为报告需要表格)
+- 单条限制:4096 字节 → 超长报告需**分片发送**(按推荐机会切分)
+- 签名机制:企业微信机器人无签名(密钥在 URL 里),实现简单
+- 失败重试:3 次指数退避,与反爬策略复用同一套重试器
+
+```python
+def send_wechat_work(webhook_url: str, markdown_content: str) -> bool:
+    payload = {
+        "msgtype": "markdown",
+        "markdown": {"content": markdown_content}
+    }
+    for attempt in range(3):
+        try:
+            resp = requests.post(webhook_url, json=payload, timeout=10)
+            if resp.json().get("errcode") == 0:
+                return True
+        except Exception:
+            time.sleep(2 ** attempt)
+    return False
+```
+
+#### 7.4.4 Markdown 报告模板
+
+```markdown
+# 跨平台选品侦察报告
+生成时间:2026-07-18 16:45:12
+数据源:淘宝(10) × 拼多多(20)
+
+## 摘要
+- 匹配对总数:12
+- 推荐机会:3(囤货 1 / 代发 2)
+- 平均毛利率:28.5%
+
+## 推荐机会
+
+### 1. [囤货] 华为 Mate60 Pro 256GB 黑色
+
+| 项 | 淘宝(售) | 拼多多(采) |
+|---|---|---|
+| 链接 | tb_001 | pdd_003 |
+| 价格 | ¥6999 | ¥5599 |
+| 店铺 | 华为官方旗舰店 | XX数码旗舰店(4.8分,1200天) |
+| 7日销量 | 1200 | 380 |
+
+- **利润**:单件毛利 ¥1120 / 毛利率 30.2%
+- **风险**:低 —— 无异常
+- **行动方案**:
+  - 策略:囤货
+  - 理由:利润率高(>30%)、销量稳定(日均 32 件)、供应商老店(1200 天)可靠
+  - 建议首批量:32 件(7 天周转)
+  - 首批投入:¥179,488
+  - 预期日销:32.6 件
+  - 回本周期:约 17 天
+
+---
+(更多机会...)
+
+## 风险提示
+本报告由 AI 生成,仅供决策参考。品牌侵权、平台政策变化、价格波动等风险需人工复核。
+系统过滤阈值:毛利率 ≥ 25% / 匹配分 ≥ 0.85 / 风险非高 / LLM 确认同款
+```
+
+**设计要点**:
+- 摘要前置:卖家 3 秒内能看到"今天有多少机会"
+- 每个机会一屏:商品信息 → 利润 → 风险 → 行动方案,决策链路完整
+- 风险提示 + 阈值声明:合规免责,同时让卖家知道过滤标准
 
 ---
 
@@ -555,18 +754,26 @@ Demo 聚焦于**同款匹配**这条核心链路，用 < 500 行 Python 代码�
 
 ```
 demo/
-├── cli.py              # CLI 入口（argparse）
-├── models.py           # Pydantic 数据模型
+├── cli.py              # CLI 入口（argparse，接入推荐 + 推送）
+├── models.py           # Pydantic 数据模型（含 Recommendation / ActionPlan）
 ├── embedder.py         # 通义千问 Embedding API 调用（支持 Mock 模式）
 ├── matcher.py          # 向量检索 + 精排 + LLM 复核
 ├── profit.py           # 利润计算
 ├── risk.py             # 风险评估（规则层）
+├── recommender.py      # 方案生成：代发/囤货决策 + 关键指标计算
+├── pusher.py           # 推送通道：Markdown 报告 / 企业微信 / 通用 HTTP
 ├── data/
 │   ├── taobao_sample.jsonl   # 10 条淘宝样本
 │   └── pdd_sample.jsonl      # 20 条拼多多样本
+├── reports/            # Markdown 报告输出目录（运行时生成）
 ├── requirements.txt
 └── README.md
 ```
+
+**模块职责边界：**
+- `recommender.py`：只做"过滤 + 决策"，不做推送。输入 `List[MatchResult]`，输出 `List[Recommendation]`
+- `pusher.py`：只做"渲染 + 发送"，不做业务判断。输入 `List[Recommendation]`，输出文件 / HTTP 响应
+- `cli.py`：负责编排三者，不承载业务逻辑
 
 ### 8.3 关键代码片段
 
@@ -625,13 +832,44 @@ def assess_risk(match, source, target):
 ### 8.4 运行方式
 
 ```bash
-# Mock 模式（无 API Key）
+# Mock 模式（无 API Key），默认只生成本地 Markdown 报告
 python cli.py --taobao data/taobao_sample.jsonl --pdd data/pdd_sample.jsonl
 
 # 通义千问 API 模式
 export DASHSCOPE_API_KEY=your_key
 python cli.py --taobao data/taobao_sample.jsonl --pdd data/pdd_sample.jsonl
+
+# 多通道推送：本地报告 + 企业微信机器人
+python cli.py --taobao data/taobao_sample.jsonl --pdd data/pdd_sample.jsonl \
+    --push markdown,wechat --webhook https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx
+
+# 通用 HTTP POST（接入飞书/钉钉/自建系统）
+python cli.py --taobao data/taobao_sample.jsonl --pdd data/pdd_sample.jsonl \
+    --push http --webhook https://your-server.com/api/collect
+
+# 自定义过滤阈值（放宽条件，看更多机会）
+python cli.py --taobao data/taobao_sample.jsonl --pdd data/pdd_sample.jsonl \
+    --margin-threshold 15 --score-threshold 0.7
+
+# 关闭方案生成，只输出原始匹配表格（保持原始终端行为）
+python cli.py --taobao data/taobao_sample.jsonl --pdd data/pdd_sample.jsonl --no-recommend
 ```
+
+**CLI 参数一览：**
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--taobao` | 必填 | 淘宝商品 JSONL 路径 |
+| `--pdd` | 必填 | 拼多多商品 JSONL 路径 |
+| `--top-n` | 5 | 终端输出 Top-N 匹配详情 |
+| `--no-llm` | False | 跳过 LLM 复核（用 Mock） |
+| `--api-key` | 环境变量 | 通义千问 API Key |
+| `--push` | `markdown` | 推送通道，逗号分隔：`markdown`/`wechat`/`http` |
+| `--webhook` | None | wechat/http 通道的 URL |
+| `--report-dir` | `./reports` | Markdown 报告保存目录 |
+| `--margin-threshold` | 25 | 毛利率过滤阈值（%） |
+| `--score-threshold` | 0.85 | 匹配分过滤阈值 |
+| `--no-recommend` | False | 关闭方案生成，只输出原始表格 |
 
 ---
 
@@ -702,9 +940,15 @@ python cli.py --taobao data/taobao_sample.jsonl --pdd data/pdd_sample.jsonl
 | 白底图 vs 场景图怎么匹配？ | 生产环境加 CLIP 图像表征 + 预处理（统一白底化 + 多尺度裁剪） |
 | LLM 复核被绕过怎么办？ | 结构化输出 + temperature=0 + 关键商品多次采样投票（3 次中 2 次为"是"才通过） |
 | 反爬被封怎么办？ | 降级到缓存数据（最近一次成功爬取的数据）+ 告警通知运维 |
+| 为什么方案生成要区分代发/囤货？ | 两者库存风险承担方不同（供应商 vs 卖家），决策门槛必须不同，否则要么错过囤货高利润机会，要么让卖家盲目压货 |
+| 为什么囤货门槛比代发高？ | 囤货占资金、压库存、有滞销风险，必须在利润率（≥30%）、销量（7日≥50）、供应商可靠性（≥365天老店）上都更强确信 |
+| 为什么跨平台销量折损系数取 0.6？ | 行业经验值 0.5-0.7，流量结构/竞争强度/客群画像都不同，偏保守取值；生产环境应基于历史数据回归并按类目细分 |
+| 为什么囤货首批按 7 天周转？ | 试水期控制资金占用，观察真实销售节奏；跑顺后再扩到 14-30 天 |
+| 为什么推送通道选企业微信 + 通用 HTTP？ | 企业微信覆盖 90% 国内企业场景且配置简单，通用 HTTP POST 留扩展口兼容飞书/钉钉/自建系统，避免过早陷入协议细节 |
+| 为什么过滤阈值是 25% 和 0.85？ | 低于 25% 毛利太薄难覆盖退换货/客诉等隐性成本；低于 0.85 误匹配风险高，会污染推荐列表 |
 
 ---
 
 **文档版本：** v1.0
 **编写日期：** 2026-07-18
-**作者：** （候选人姓名）
+**作者：张德凯 

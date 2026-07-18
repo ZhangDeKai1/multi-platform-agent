@@ -62,3 +62,29 @@ class MatchResult(BaseModel):
     profit_margin: Optional[float] = Field(default=None, description="毛利率（%）")
     risk_level: RiskLevel = Field(default=RiskLevel.LOW, description="风险等级")
     risk_reasons: List[str] = Field(default_factory=list, description="风险原因列表")
+
+
+class ActionStrategy(str, Enum):
+    """行动方案策略"""
+    DROPSHIP = "一键代发"
+    STOCKPILE = "囤货"
+
+
+class ActionPlan(BaseModel):
+    """可执行方案"""
+    strategy: ActionStrategy = Field(description="策略：一键代发 或 囤货")
+    reason: str = Field(description="为什么选这个策略（给卖家看的人话）")
+    suggested_batch_qty: Optional[int] = Field(default=None, description="囤货：首批数量；代发：null")
+    estimated_daily_sales: float = Field(description="预期日销（件/日）")
+    payback_days: Optional[int] = Field(default=None, description="回本周期（天）")
+    estimated_batch_cost: Optional[float] = Field(default=None, description="首批投入（囤货）")
+    per_unit_profit: float = Field(description="单件毛利（元）")
+
+
+class Recommendation(BaseModel):
+    """推荐机会（含可执行方案）"""
+    match: MatchResult = Field(description="匹配结果")
+    source_product: Product = Field(description="源商品（销售端）")
+    target_product: Product = Field(description="目标商品（采购端）")
+    action_plan: ActionPlan = Field(description="可执行方案")
+    generated_at: str = Field(description="生成时间（ISO 格式）")

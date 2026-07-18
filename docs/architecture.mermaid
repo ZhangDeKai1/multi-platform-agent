@@ -1,6 +1,6 @@
 flowchart TB
     subgraph Orchestrator["调度层 Agent Orchestrator"]
-        SM["状态机管理<br/>Collect → Embed → Match<br/>→ Profit → Risk → Push"]
+        SM["状态机管理<br/>Collect → Embed → Match<br/>→ Profit → Risk → Recommend → Push"]
     end
 
     subgraph DataLayer["数据采集层"]
@@ -28,12 +28,13 @@ flowchart TB
         Profit["利润计算<br/>毛利 = 售价 - 采购价<br/>- 运费 - 佣金 - 推广"]
         Risk["风险评估<br/>规则层 + 异常检测 + LLM"]
         Filter["机会过滤<br/>毛利率≥25% + 低风险<br/>+ 置信度≥0.85"]
+        Recommender["方案生成<br/>代发 vs 囤货决策<br/>关键指标计算<br/>日销/首批量/回本周期"]
     end
 
     subgraph OutputLayer["推送层"]
-        Report["每日汇总报告<br/>Markdown / 邮件"]
-        API["API 回调<br/>Webhook 通知"]
-        Action["一键代发/囤货方案"]
+        Markdown["Markdown 本地报告<br/>reports/ 目录"]
+        WeChat["企业微信机器人<br/>Webhook Markdown 消息"]
+        HTTP["通用 HTTP POST<br/>JSON payload"]
     end
 
     Orchestrator --> DataLayer
@@ -60,9 +61,10 @@ flowchart TB
     LLM --> Risk
     Profit --> Filter
     Risk --> Filter
-    Filter --> Report
-    Filter --> API
-    Filter --> Action
+    Filter --> Recommender
+    Recommender --> Markdown
+    Recommender --> WeChat
+    Recommender --> HTTP
 
     style Orchestrator fill:#e1f5fe
     style DataLayer fill:#fff3e0

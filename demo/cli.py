@@ -12,6 +12,8 @@ from models import Product, MatchResult
 from matcher import match_products
 from profit import calculate_profit
 from risk import assess_risk
+from recommender import filter_and_recommend
+from pusher import MarkdownReport, WeChatWorkWebhook, GenericHttpPush
 
 
 def load_products(filepath: str) -> List[Product]:
@@ -105,6 +107,17 @@ def main():
     parser.add_argument("--top-n", type=int, default=5, help="显示详情的 Top-N 匹配对数量")
     parser.add_argument("--no-llm", action="store_true", help="不使用 LLM 复核（使用 Mock）")
     parser.add_argument("--api-key", type=str, default=None, help="通义千问 API Key（或设置 DASHSCOPE_API_KEY 环境变量）")
+    parser.add_argument(
+        "--push",
+        type=str,
+        default="markdown",
+        help="推送通道：markdown / wechat / http（逗号分隔，默认 markdown）",
+    )
+    parser.add_argument("--webhook", type=str, default=None, help="Webhook URL（wechat/http 通道必填）")
+    parser.add_argument("--report-dir", type=str, default="./reports", help="Markdown 报告输出目录（默认 ./reports）")
+    parser.add_argument("--margin-threshold", type=float, default=25.0, help="毛利率过滤阈值 %%（默认 25）")
+    parser.add_argument("--score-threshold", type=float, default=0.85, help="匹配分过滤阈值（默认 0.85）")
+    parser.add_argument("--no-recommend", action="store_true", help="禁用方案生成（仅输出原始匹配）")
     args = parser.parse_args()
 
     print("=" * 80)
@@ -137,6 +150,55 @@ def main():
     # 4. 输出结果
     print_results_table(matches)
     print_match_details(matches, top_n=args.top_n)
+
+    # 5. 方案生成与推送
+    if not args.no_recommend:
+        print("\n" + "=" * 80)
+        print("生成推荐方案...")
+        print("=" * 80)
+
+        recommendations = filter_and_recommend(
+            matches,
+            src_map,
+            tgt_map,
+            margin_threshold=args.margin_threshold,
+            score_threshold=args.score_threshold,
+        )
+
+        if not recommendations:
+            print(f"[过滤] 无满足条件的推荐机会（毛利率≥{args.margin_threshold}%，匹配分≥{args.score_threshold}）")
+        else:
+            print(f"[过滤] 生成 {len(recommendations)} 条推荐方案")
+
+            # 解析推送通道
+            push_channels = [ch.strip() for ch in args.push.split(",")]
+            metadata = {
+                "generated_at": recommendations[0].generated_at if recommendations else "",
+                "source_summary": f"淘宝({len(source_products)}) × 拼多多({len(target_products)})",
+                "total_matches": len(matches),
+                "margin_threshold": args.margin_threshold,
+                "score_threshold": args.score_threshold,
+            }
+
+            # 执行推送
+            for channel in push_channels:
+                if channel == "markdown":
+                    pusher = MarkdownReport(output_dir=args.report_dir)
+                    pusher.push(recommendations, metadata)
+                elif channel == "wechat":
+                    if not args.webhook:
+                        print("[错误] wechat 通道需要 --webhook 参数")
+                        continue
+                    pusher = WeChatWorkWebhook(webhook_url=args.webhook)
+                    pusher.push(recommendations, metadata)
+                elif channel == "http":
+                    if not args.webhook:
+                        print("[错误] http 通道需要 --webhook 参数")
+                        continue
+                    pusher = GenericHttpPush(url=args.webhook)
+                    pusher.push(recommendations, metadata)
+                else:
+                    print(f"[警告] 未知推送通道：{channel}")
 
     print("\n[完成] Demo 运行结束。")
 
